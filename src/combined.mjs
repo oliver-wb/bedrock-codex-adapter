@@ -3,6 +3,7 @@ import https from 'node:https';
 import { timingSafeEqual } from 'node:crypto';
 import * as zlib from 'node:zlib';
 import { WebSocket, WebSocketServer } from 'ws';
+import { filterReasoning, SwitchHistory } from './switch-history.mjs';
 
 const MAX_BYTES = 32 * 1024 * 1024;
 const OPENAI_BASE = 'https://chatgpt.com/backend-api/codex';
@@ -92,7 +93,8 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
     }
     try {
       const body = await readBody(req);
-      const { model, service_tier } = jsonFrame(body) ?? {};
+      const request = jsonFrame(body) ?? {};
+      const { model, service_tier } = request;
       const backend = route(model);
       if (backend === 'bedrock') validateServiceTier?.(model, service_tier);
       const { url, headers } = target(backend, path.slice('/v1'.length), req);
@@ -115,7 +117,7 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
         reply.pipe(res);
       });
       count(backend, 'http', model);
-      upstream.end(body);
+      upstream.end(filterReasoning(request, backend) ? JSON.stringify(request) : body);
     } catch (error) {
       if (!res.destroyed) jsonError(res, error.status ?? 502, error.status ? error.message : 'Gateway request failed');
     }
@@ -127,6 +129,7 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
     }
     wsServer.handleUpgrade(req, socket, head, client => {
       let backend, upstream, lastModel;
+      const history = new SwitchHistory(MAX_BYTES);
       let waiting = [], waitingBytes = 0;
       function stop(status, message) {
         if (client.readyState !== WebSocket.OPEN) return;
@@ -140,27 +143,35 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
       function connect(destination) {
         const { url, headers } = target(destination, '/responses', req);
         url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-        upstream = new WebSocket(url, { headers, followRedirects: false, perMessageDeflate: false,
+        const prior = upstream;
+        const next = new WebSocket(url, { headers, followRedirects: false, perMessageDeflate: false,
           handshakeTimeout: 15000, maxPayload: MAX_BYTES });
+        // Retired sockets may emit close, error or late frames after a switch.
+        upstream = next;
         backend = destination;
-        upstream.on('error', () => stop(502, 'Could not reach ' + backend));
-        upstream.on('unexpected-response', (_, reply) => {
+        prior?.terminate();
+        next.on('error', () => { if (next === upstream) stop(502, 'Could not reach ' + destination); });
+        next.on('unexpected-response', (_, reply) => {
           reply.resume();
-          stop(reply.statusCode, backend + ' rejected the WebSocket connection (' + reply.statusCode + ')');
-          upstream.terminate();
+          if (next === upstream) stop(reply.statusCode, destination + ' rejected the WebSocket connection (' + reply.statusCode + ')');
+          next.terminate();
         });
-        upstream.on('open', () => {
-          if (client.readyState !== WebSocket.OPEN) return upstream.terminate();
+        next.on('open', () => {
+          if (next !== upstream || client.readyState !== WebSocket.OPEN) return next.terminate();
           for (const data of waiting) sendUp(data);
           waiting = []; waitingBytes = 0;
         });
-        upstream.on('message', (data, binary) => {
-          if (client.readyState !== WebSocket.OPEN) return;
+        next.on('message', (data, binary) => {
+          if (next !== upstream || client.readyState !== WebSocket.OPEN) return;
           if (client.bufferedAmount + data.length > MAX_BYTES) return stop(503, 'Client backpressure');
-          client.send(data, { binary }, err => { if (err) upstream.terminate(); });
+          if (!binary) {
+            try { history.observe(JSON.parse(data.toString()), data.length); }
+            catch { /* Non-JSON frames pass through unchanged. */ }
+          }
+          client.send(data, { binary }, err => { if (err) next.terminate(); });
         });
-        upstream.on('close', code => {
-          if (client.readyState === WebSocket.OPEN) client.close(code === 1000 ? 1000 : 1011);
+        next.on('close', code => {
+          if (next === upstream && client.readyState === WebSocket.OPEN) client.close(code === 1000 ? 1000 : 1011);
         });
       }
       client.on('error', () => upstream?.terminate());
@@ -173,9 +184,13 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
           if (frame?.type === 'response.create') {
             const model = frame.model ?? lastModel;
             const destination = route(model);
-            if (backend && backend !== destination) throw fail(409, 'Use a new connection to change backends');
+            const switching = !!backend && backend !== destination;
             if (destination === 'bedrock') validateServiceTier?.(model, frame.service_tier);
-            if (!upstream) connect(destination);
+            const changed = filterReasoning(frame, destination);
+            history.prepare(frame, switching, bytes.length);
+            if (changed || switching) bytes = Buffer.from(JSON.stringify(frame));
+            if (bytes.length > MAX_BYTES) throw fail(413, 'Expanded history exceeds 32 MiB');
+            if (!upstream || switching) connect(destination);
             lastModel = model;
             count(destination, 'websocket', frame.model);
           }

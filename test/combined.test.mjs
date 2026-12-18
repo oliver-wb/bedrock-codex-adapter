@@ -13,6 +13,7 @@ const catalog = { models: [{ slug: 'gpt-6.2-sol' }, { slug: 'global.openai.gpt-6
 
 async function backend(t) {
   const requests = [], frames = [];
+  const replies = [];
   const server = http.createServer(async (req, res) => {
     let body = '';
     for await (const data of req) body += data;
@@ -23,7 +24,7 @@ async function backend(t) {
   const sockets = new WebSocketServer({ server });
   sockets.on('connection', (ws, req) => {
     requests.push({ path: req.url, headers: req.headers });
-    ws.on('message', data => { frames.push(JSON.parse(data)); ws.send(data.toString()); });
+    ws.on('message', data => { frames.push(JSON.parse(data)); for (const reply of replies.shift() ?? [JSON.parse(data)]) ws.send(JSON.stringify(reply)); });
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => {
@@ -31,7 +32,7 @@ async function backend(t) {
     sockets.close(); server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   });
-  return { url: 'http://127.0.0.1:' + server.address().port, requests, frames };
+  return { url: 'http://127.0.0.1:' + server.address().port, requests, frames, replies };
 }
 
 async function setup(t) {
@@ -78,7 +79,7 @@ test('one catalog routes HTTP fallback to the selected destination with isolated
   assert.equal(chatgpt.requests.length, 1); assert.equal(bedrock.requests.length, 1);
 });
 
-test('pins WebSocket continuations to one backend and rejects cross-route frames', async t => {
+test('preserves same-route continuations and refuses a switch during an active response', async t => {
   const { port, chatgpt, bedrock } = await setup(t);
   for (const [index, destination] of [chatgpt, bedrock].entries()) {
     const ws = new WebSocket('ws://127.0.0.1:' + port + '/v1/responses', { headers });
@@ -97,4 +98,92 @@ test('pins WebSocket continuations to one backend and rejects cross-route frames
     await closed;
     assert.equal(destination.frames.length, 2);
   }
+});
+
+const models = catalog.models.map(m => m.slug);
+const thought = (index, id) => ({ type: 'reasoning', id, summary: [],
+  encrypted_content: index ? 'rsn_eyJ.example.signature' : 'gAAAA-example' });
+const user = { type: 'message', role: 'user', content: 'Remember the color teal' };
+const assistant = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] };
+const tools = { type: 'additional_tools', tools: [{ name: 'lookup' }] };
+const call = { type: 'custom_tool_call', name: 'lookup', call_id: 'abc', input: 'color' };
+const result = { type: 'custom_tool_call_output', call_id: 'abc', output: 'teal' };
+const done = (id, output) => ({ type: 'response.completed', response: { id, output } });
+
+async function socket(t, port) {
+  const ws = new WebSocket('ws://127.0.0.1:' + port + '/v1/responses', { headers });
+  t.after(() => ws.terminate());
+  await once(ws, 'open');
+  return async body => {
+    const answer = once(ws, 'message');
+    ws.send(JSON.stringify({ type: 'response.create', ...body }));
+    return JSON.parse((await answer)[0]);
+  };
+}
+
+for (const from of [0, 1]) {
+  const to = 1 - from;
+  const direction = from ? 'Bedrock to ChatGPT' : 'ChatGPT to Bedrock';
+  test(direction + ': restored mixed history over a fresh socket and compressed HTTP', async t => {
+    const { port, chatgpt, bedrock } = await setup(t);
+    const destination = [chatgpt, bedrock][to];
+    const local = thought(to, 'local');
+    const opaque = { type: 'compaction', encrypted_content: 'opaque' };
+    const input = [tools, user, thought(from, 'foreign'), call, result, local, assistant, opaque];
+    const body = { model: models[to], input, include: ['reasoning.encrypted_content'], reasoning: { effort: 'high' } };
+    const expected = { ...body, input: [tools, user, call, result, local, assistant, opaque] };
+    const send = await socket(t, port);
+    assert.deepEqual(await send(body), { type: 'response.create', ...expected });
+    for (const path of ['/responses', '/responses/compact']) {
+      const response = await fetch('http://127.0.0.1:' + port + '/v1' + path, {
+        method: 'POST', headers: { ...headers, 'content-encoding': 'gzip' }, body: gzipSync(JSON.stringify(body)),
+      });
+      assert.equal(response.status, 200);
+      await response.text();
+      assert.deepEqual(destination.requests.at(-1).body, expected);
+    }
+  });
+
+  test(direction + ': same socket can switch back, preserving tool history and credential isolation', async t => {
+    const { port, chatgpt, bedrock } = await setup(t);
+    const [source, destination] = from ? [bedrock, chatgpt] : [chatgpt, bedrock];
+    const send = await socket(t, port);
+    source.replies.push([done('r1', [thought(from, 'a'), call])], [done('r2', [assistant])]);
+    destination.replies.push([done('r3', [thought(to, 'b'), assistant])]);
+    await send({ model: models[from], input: [tools, user] });
+    await send({ previous_response_id: 'r1', input: [result] });
+    assert.equal(source.frames[1].previous_response_id, 'r1');
+    const next = { role: 'user', content: 'Which color?' };
+    const switched = await send({ model: models[to], previous_response_id: 'r2', input: [next] });
+    assert.equal(switched.type, 'response.completed');
+    assert.deepEqual(destination.frames[0].input, [tools, user, call, result, assistant, next]);
+    assert.equal(destination.frames[0].previous_response_id, undefined);
+    checkHeaders(destination.requests[0].headers, to ? 'bedrock' : 'chatgpt');
+    const back = await send({ model: models[from], previous_response_id: 'r3', input: [tools, next] });
+    assert.deepEqual(back.input, [tools, user, call, result, assistant, next, assistant, next]);
+    assert.equal(back.previous_response_id, undefined);
+    assert.equal(source.requests.length, 2);
+    checkHeaders(source.requests[1].headers, from ? 'bedrock' : 'chatgpt');
+  });
+}
+
+test('switch with an explicit transcript uses only the supplied branch', async t => {
+  const { port, chatgpt, bedrock } = await setup(t);
+  const send = await socket(t, port);
+  chatgpt.replies.push([done('original', [thought(0, 'chat'), assistant])]);
+  await send({ model: models[0], input: 'branch only' });
+  const switched = await send({ model: models[1], input: [user, thought(0, 'chat'), assistant] });
+  assert.deepEqual(switched.input, [user, assistant]);
+  assert.equal(bedrock.frames.length, 1);
+});
+
+test('unknown and cross-socket response references never inherit cached history', async t => {
+  const { port, chatgpt, bedrock } = await setup(t);
+  const first = await socket(t, port), second = await socket(t, port);
+  chatgpt.replies.push([done('private', [assistant])], [done('separate', [assistant])]);
+  await first({ model: models[0], input: 'private' });
+  await second({ model: models[0], input: 'separate' });
+  const answer = await second({ model: models[1], previous_response_id: 'private', input: 'next' });
+  assert.equal(answer.status, 409);
+  assert.equal(bedrock.requests.length, 0);
 });
