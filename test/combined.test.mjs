@@ -15,9 +15,15 @@ async function backend(t) {
   const requests = [], frames = [];
   const replies = [];
   const server = http.createServer(async (req, res) => {
-    let body = '';
-    for await (const data of req) body += data;
-    requests.push({ path: req.url, headers: req.headers, body: JSON.parse(body) });
+    const chunks = [];
+    for await (const data of req) chunks.push(data);
+    const raw = Buffer.concat(chunks);
+    if (req.url.startsWith('/backend-api/codex/images/')) {
+      requests.push({ path: req.url, headers: req.headers, raw });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end('{"data":[]}');
+    }
+    requests.push({ path: req.url, headers: req.headers, body: JSON.parse(raw) });
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end('data: example\n\n');
   });
@@ -186,4 +192,39 @@ test('unknown and cross-socket response references never inherit cached history'
   const answer = await second({ model: models[1], previous_response_id: 'private', input: 'next' });
   assert.equal(answer.status, 409);
   assert.equal(bedrock.requests.length, 0);
+});
+
+test('image generation and edits use ChatGPT credentials and preserve the payload', async t => {
+  const { port, chatgpt, bedrock } = await setup(t);
+  const base = 'http://127.0.0.1:' + port + '/v1/images/';
+  for (const [action, type, body] of [
+    ['generations', 'application/json', Buffer.from('{"model":"gpt-image-2","prompt":"a leaf"}')],
+    ['edits', 'multipart/form-data; boundary=test', Buffer.from('--test\r\nContent-Disposition: form-data; name="image"\r\n\r\n\xff\x00\r\n--test--\r\n', 'latin1')],
+  ]) {
+    const response = await fetch(base + action, { method: 'POST', headers: { ...headers, 'content-type': type }, body });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { data: [] });
+    const request = chatgpt.requests.at(-1);
+    assert.equal(request.path, '/backend-api/codex/images/' + action);
+    assert.equal(request.headers['content-type'], type);
+    assert.deepEqual(request.raw, body);
+    checkHeaders(request.headers, 'chatgpt');
+  }
+  assert.equal(chatgpt.requests.length, 2);
+  assert.equal(bedrock.requests.length, 0);
+});
+
+test('image routes require both credentials and reject other methods and paths', async t => {
+  const { port, chatgpt, bedrock } = await setup(t);
+  for (const [action, method, credentials, status] of [
+    ['generations', 'POST', { authorization: headers.authorization }, 401],
+    ['edits', 'POST', { 'x-gateway-key': token }, 401],
+    ['generations', 'POST', { ...headers, authorization: 'Bearer ' + token }, 401],
+    ['generations', 'GET', headers, 404],
+    ['variations', 'POST', headers, 404],
+  ]) {
+    const response = await fetch('http://127.0.0.1:' + port + '/v1/images/' + action, { method, headers: credentials });
+    assert.equal(response.status, status);
+  }
+  assert.equal(chatgpt.requests.length + bedrock.requests.length, 0);
 });

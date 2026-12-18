@@ -88,18 +88,31 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(path === '/health' ? JSON.stringify({ ok: true, routes: stats }) : catalogBody);
     }
-    if (req.method !== 'POST' || !['/v1/responses', '/v1/responses/compact'].includes(path)) {
+    const image = path === '/v1/images/generations' || path === '/v1/images/edits';
+    if (req.method !== 'POST' || (!image && !['/v1/responses', '/v1/responses/compact'].includes(path))) {
       return jsonError(res, 404, 'Unsupported gateway route');
     }
     try {
       const body = await readBody(req);
-      const request = jsonFrame(body) ?? {};
-      const { model, service_tier } = request;
-      const backend = route(model);
-      if (backend === 'bedrock') validateServiceTier?.(model, service_tier);
+      // Image edits can be multipart. Preserve the boundary and binary parts verbatim.
+      let backend, model, payload = body;
+      if (image) {
+        backend = 'chatgpt';
+        model = path.slice('/v1/'.length);
+      } else {
+        const request = jsonFrame(body) ?? {};
+        model = request.model;
+        backend = route(model);
+        if (backend === 'bedrock') validateServiceTier?.(model, request.service_tier);
+        if (filterReasoning(request, backend)) payload = JSON.stringify(request);
+      }
       const { url, headers } = target(backend, path.slice('/v1'.length), req);
       const upstream = (url.protocol === 'https:' ? https : http).request(url, {
-        method: 'POST', headers: { ...headers, 'content-type': 'application/json', accept: req.headers.accept ?? 'text/event-stream' },
+        method: 'POST', headers: {
+          ...headers,
+          'content-type': image ? req.headers['content-type'] ?? 'application/json' : 'application/json',
+          accept: req.headers.accept ?? (image ? 'application/json' : 'text/event-stream'),
+        },
       });
       res.on('close', () => upstream.destroy());
       upstream.on('error', () => {
@@ -117,7 +130,7 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
         reply.pipe(res);
       });
       count(backend, 'http', model);
-      upstream.end(filterReasoning(request, backend) ? JSON.stringify(request) : body);
+      upstream.end(payload);
     } catch (error) {
       if (!res.destroyed) jsonError(res, error.status ?? 502, error.status ? error.message : 'Gateway request failed');
     }
