@@ -1,11 +1,12 @@
 import http from 'node:http';
+import { buffer } from 'node:stream/consumers';
+import { forward, socketOptions } from './transport.mjs';
 import https from 'node:https';
 import { timingSafeEqual, randomUUID, createHash } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import { UnsupportedSolSpeed } from './sol-speed.mjs';
 import { ResponseHistory } from './response-history.mjs';
 
-const MAX_BYTES = 32 * 1024 * 1024;
 const validCloseCode = code => code >= 1000 && code !== 1004 && code !== 1005 && code !== 1006 && code !== 1015;
 const digest = value => value === undefined ? undefined : createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 const countTypes = items => (Array.isArray(items) ? items : []).reduce((counts, item) => {
@@ -17,7 +18,7 @@ const countTypes = items => (Array.isArray(items) ? items : []).reduce((counts, 
 export function createAdapter({ token, upstreamBaseUrl, sign, readModelCatalog, validateServiceTier, defaultServiceTier = 'default', modelAliases = {}, log = () => {}, retainAdditionalTools = true }) {
   if (typeof token !== 'string' || token.length < 32) throw new Error('A local token of at least 32 characters is required');
   const base = new URL(upstreamBaseUrl);
-  const wsServer = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_BYTES });
+  const wsServer = new WebSocketServer({ noServer: true, ...socketOptions });
   const agent = base.protocol === 'https:' ? new https.Agent({ keepAlive: true }) : new http.Agent({ keepAlive: true });
   const upstreamSockets = new Set();
   const stats = {
@@ -130,15 +131,8 @@ export function createAdapter({ token, upstreamBaseUrl, sign, readModelCatalog, 
       }
     }
     if (req.url !== '/v1/responses' || req.method !== 'POST') return error(res, 404, 'Unsupported adapter route');
-    let size = 0;
-    const chunks = [];
     try {
-      for await (const chunk of req) {
-        size += chunk.length;
-        if (size > MAX_BYTES) return error(res, 413, 'Request exceeds 32 MiB');
-        chunks.push(chunk);
-      }
-      const body = prepare(Buffer.concat(chunks), 'http');
+      const body = prepare(await buffer(req), 'http');
       const url = upstreamUrl('/v1/responses');
       const headers = await sign(url, 'POST', body, {
         'content-type': 'application/json', accept: 'text/event-stream',
@@ -181,7 +175,7 @@ export function createAdapter({ token, upstreamBaseUrl, sign, readModelCatalog, 
       const headers = await sign(url, 'GET', Buffer.alloc(0), {});
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       upstream = new WebSocket(url, {
-        headers, perMessageDeflate: false, maxPayload: MAX_BYTES, handshakeTimeout: 15000,
+        headers, ...socketOptions, handshakeTimeout: 15000,
         followRedirects: false,
       });
       upstreamSockets.add(upstream);
@@ -211,10 +205,8 @@ export function createAdapter({ token, upstreamBaseUrl, sign, readModelCatalog, 
             try {
               const nextTrace = { id, request: trace.request + 1, started: Date.now(), events: {} };
               const outgoing = prepare(data, 'websocket', { id, request: nextTrace.request }, toolState, binary);
-              if (outgoing.length > MAX_BYTES) return client.close(1009, 'Expanded history exceeds 32 MiB');
-              if (upstream.bufferedAmount > MAX_BYTES) return client.close(1013, 'Upstream backpressure');
               trace = nextTrace;
-              upstream.send(outgoing, { binary }, e => { if (e) client.close(1011, 'Upstream send failed'); });
+              forward(client, upstream, outgoing, binary, () => client.close(1011, 'Upstream send failed'));
             } catch (error) {
               if (!(error instanceof UnsupportedSolSpeed)) return client.close(1007, 'Invalid JSON');
               client.send(JSON.stringify({ type: 'error', status: error.status, error: {
@@ -239,8 +231,7 @@ export function createAdapter({ token, upstreamBaseUrl, sign, readModelCatalog, 
             }
             if (!binary) observe(data, trace);
             if (client.readyState !== WebSocket.OPEN) return;
-            if (client.bufferedAmount > MAX_BYTES) return client.close(1013, 'Client backpressure');
-            client.send(data, { binary }, e => { if (e) upstream.terminate(); });
+            forward(upstream, client, data, binary, () => upstream.terminate());
           });
           client.on('close', () => {
             stats.active_connections--;

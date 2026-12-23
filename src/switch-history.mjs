@@ -22,14 +22,12 @@ function items(input) {
 
 // previous_response_id is local to the upstream socket. Keep just the latest
 // completed chain on this client socket for a switch that sends only a delta.
-// No replay across clients, unknown branches, failed turns or oversized chains.
+// No replay across clients, unknown branches or failed turns.
 export class SwitchHistory {
   #last;
   #pending;
-  #limit;
-  constructor(limit) { this.#limit = limit; }
 
-  prepare(frame, switching, bytes) {
+  prepare(frame, switching) {
     const parent = frame.previous_response_id;
     const previous = parent && parent === this.#last?.id ? this.#last : undefined;
     if (switching && this.#pending) {
@@ -52,19 +50,15 @@ export class SwitchHistory {
       frame.input = [...tools, ...previous.history, ...input.filter(item => item?.type !== 'additional_tools')];
       delete frame.previous_response_id;
     }
-    const size = (previous?.size ?? 0) + bytes;
-    this.#pending = (parent && !previous) || size > this.#limit
-      ? { unavailable: true } : { tools, history, size, output: [], streamedBytes: 0 };
+    this.#pending = parent && !previous ? { unavailable: true } : { tools, history, output: [] };
     this.#last = undefined;
   }
 
-  observe(event, bytes) {
+  observe(event) {
     const pending = this.#pending;
     if (!pending) return;
     if (event.type === 'response.output_item.done' && event.item && !pending.unavailable) {
-      pending.streamedBytes += bytes;
-      if (pending.size + pending.streamedBytes > this.#limit) this.#pending = { unavailable: true };
-      else if (!encryptedReasoning(event.item)) pending.output.push(event.item);
+      if (!encryptedReasoning(event.item)) pending.output.push(event.item);
     }
     if (!['response.completed', 'error', 'response.failed', 'response.incomplete', 'response.cancelled'].includes(event.type)) return;
     if (pending.remaining > 1) {
@@ -77,10 +71,7 @@ export class SwitchHistory {
       if (id && !pending.unavailable) {
         const full = Array.isArray(output) && output.length > 0;
         const visible = full ? output.filter(item => !encryptedReasoning(item)) : pending.output;
-        const size = pending.size + (full ? bytes : pending.streamedBytes);
-        if (size <= this.#limit) this.#last = {
-          id, tools: pending.tools, history: [...pending.history, ...visible], size,
-        };
+        this.#last = { id, tools: pending.tools, history: [...pending.history, ...visible] };
       }
     }
   }

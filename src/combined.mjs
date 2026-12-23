@@ -1,11 +1,13 @@
 import http from 'node:http';
+import { buffer } from 'node:stream/consumers';
+import { forward, socketOptions } from './transport.mjs';
 import https from 'node:https';
 import { timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import * as zlib from 'node:zlib';
 import { WebSocket, WebSocketServer } from 'ws';
 import { filterReasoning, SwitchHistory } from './switch-history.mjs';
 
-const MAX_BYTES = 32 * 1024 * 1024;
 const OPENAI_BASE = 'https://chatgpt.com/backend-api/codex';
 const BEDROCK_BASE = 'http://127.0.0.1:8788/v1';
 
@@ -23,21 +25,15 @@ function jsonFrame(bytes) {
   catch { throw fail(400, 'Invalid JSON'); }
 }
 
+const decoders = { gzip: zlib.gunzip, br: zlib.brotliDecompress, zstd: zlib.zstdDecompress };
+
 async function readBody(req) {
-  let size = 0;
-  const chunks = [];
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > MAX_BYTES) throw fail(413, 'Request too large');
-    chunks.push(chunk);
-  }
-  const body = Buffer.concat(chunks);
+  const body = await buffer(req);
   const encoding = req.headers['content-encoding'] ?? 'identity';
   if (encoding === 'identity') return body;
-  const decode = { gzip: zlib.gunzipSync, br: zlib.brotliDecompressSync, zstd: zlib.zstdDecompressSync }[encoding];
-  if (!Object.hasOwn({ gzip: true, br: true, zstd: true }, encoding) || !decode) throw fail(415, 'Unsupported content encoding');
-  try { return decode(body, { maxOutputLength: MAX_BYTES }); }
-  catch { throw fail(400, 'Invalid or oversized compressed request'); }
+  if (!Object.hasOwn(decoders, encoding) || !decoders[encoding]) throw fail(415, 'Unsupported content encoding');
+  try { return await promisify(decoders[encoding])(body); }
+  catch { throw fail(400, 'Invalid compressed request'); }
 }
 
 export function createCombinedGateway({ token, catalog, validateServiceTier, chatgptBase = OPENAI_BASE, bedrockBase = BEDROCK_BASE, log = () => {} }) {
@@ -47,7 +43,7 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
     /^(global|us)\.openai\./.test(model.slug) ? 'bedrock' : 'chatgpt']));
   const catalogBody = JSON.stringify(catalog);
   const stats = { chatgpt: { websocket: 0, http: 0 }, bedrock: { websocket: 0, http: 0 } };
-  const wsServer = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_BYTES });
+  const wsServer = new WebSocketServer({ noServer: true, ...socketOptions });
 
   function authorized(req) {
     const header = req.headers['x-gateway-key'];
@@ -142,23 +138,25 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
     }
     wsServer.handleUpgrade(req, socket, head, client => {
       let backend, upstream, lastModel;
-      const history = new SwitchHistory(MAX_BYTES);
-      let waiting = [], waitingBytes = 0;
+      const history = new SwitchHistory();
+      let waiting = [];
       function stop(status, message) {
         if (client.readyState !== WebSocket.OPEN) return;
         client.send(JSON.stringify({ type: 'error', status, error: { type: 'gateway_error', message } }));
         client.close(status < 500 ? 1008 : 1011, message.slice(0, 110));
       }
       function sendUp(data) {
-        if (upstream.bufferedAmount + data.length > MAX_BYTES) return stop(503, 'Upstream backpressure');
-        upstream.send(data, { binary: false }, err => { if (err) stop(502, 'Upstream send failed'); });
+        const active = upstream;
+        forward(client, active, data, false, () => {
+          if (active === upstream) stop(502, 'Upstream send failed');
+        });
       }
       function connect(destination) {
         const { url, headers } = target(destination, '/responses', req);
         url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
         const prior = upstream;
-        const next = new WebSocket(url, { headers, followRedirects: false, perMessageDeflate: false,
-          handshakeTimeout: 15000, maxPayload: MAX_BYTES });
+        const next = new WebSocket(url, { headers, followRedirects: false, ...socketOptions,
+          handshakeTimeout: 15000 });
         // Retired sockets may emit close, error or late frames after a switch.
         upstream = next;
         backend = destination;
@@ -172,16 +170,16 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
         next.on('open', () => {
           if (next !== upstream || client.readyState !== WebSocket.OPEN) return next.terminate();
           for (const data of waiting) sendUp(data);
-          waiting = []; waitingBytes = 0;
+          waiting = [];
+          if (!next.bufferedAmount) client.resume();
         });
         next.on('message', (data, binary) => {
           if (next !== upstream || client.readyState !== WebSocket.OPEN) return;
-          if (client.bufferedAmount + data.length > MAX_BYTES) return stop(503, 'Client backpressure');
           if (!binary) {
-            try { history.observe(JSON.parse(data.toString()), data.length); }
+            try { history.observe(JSON.parse(data.toString())); }
             catch { /* Non-JSON frames pass through unchanged. */ }
           }
-          client.send(data, { binary }, err => { if (err) next.terminate(); });
+          forward(next, client, data, binary, () => next.terminate());
         });
         next.on('close', code => {
           if (next === upstream && client.readyState === WebSocket.OPEN) client.close(code === 1000 ? 1000 : 1011);
@@ -200,9 +198,8 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
             const switching = !!backend && backend !== destination;
             if (destination === 'bedrock') validateServiceTier?.(model, frame.service_tier);
             const changed = filterReasoning(frame, destination);
-            history.prepare(frame, switching, bytes.length);
+            history.prepare(frame, switching);
             if (changed || switching) bytes = Buffer.from(JSON.stringify(frame));
-            if (bytes.length > MAX_BYTES) throw fail(413, 'Expanded history exceeds 32 MiB');
             if (!upstream || switching) connect(destination);
             lastModel = model;
             count(destination, 'websocket', frame.model);
@@ -210,8 +207,9 @@ export function createCombinedGateway({ token, catalog, validateServiceTier, cha
           if (!upstream) throw fail(400, 'The first frame must specify a model');
           if (upstream.readyState === WebSocket.OPEN) return sendUp(bytes);
           if (upstream.readyState !== WebSocket.CONNECTING) return stop(502, 'Upstream disconnected');
-          if (waitingBytes + bytes.length > MAX_BYTES || waiting.length >= 128) return stop(413, 'Too many queued frames');
-          waiting.push(bytes); waitingBytes += bytes.length;
+          if (waiting.length >= 128) return stop(413, 'Too many queued frames');
+          client.pause();
+          waiting.push(bytes);
         } catch (error) { stop(error.status ?? 502, error.status ? error.message : 'Could not open upstream connection'); }
       });
     });

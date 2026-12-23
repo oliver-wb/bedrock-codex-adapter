@@ -3,27 +3,26 @@ import assert from 'node:assert/strict';
 import { SwitchHistory, filterReasoning } from '../src/switch-history.mjs';
 
 test('uses streamed output when completion omits output and honors replacement tool declarations', () => {
-  const state = new SwitchHistory(4096);
+  const state = new SwitchHistory();
   const user = { role: 'user', content: 'start' };
   const reply = { role: 'assistant', content: 'hello' };
-  state.prepare({ input: [{ type: 'additional_tools', tools: ['original'] }, user] }, false, 100);
+  state.prepare({ input: [{ type: 'additional_tools', tools: ['original'] }, user] }, false);
   for (const item of [{ type: 'reasoning', encrypted_content: 'opaque' }, reply]) {
-    state.observe({ type: 'response.output_item.done', item }, 100);
+    state.observe({ type: 'response.output_item.done', item });
   }
-  state.observe({ type: 'response.completed', response: { id: 'a', output: [] } }, 100);
+  state.observe({ type: 'response.completed', response: { id: 'a', output: [] } });
   const replacement = { type: 'additional_tools', tools: [] };
   const next = { previous_response_id: 'a', input: [replacement, user] };
-  state.prepare(next, true, 100);
+  state.prepare(next, true);
   assert.deepEqual(next, { input: [replacement, user, reply, user] });
 });
 
-test('failed or oversized responses cannot be used as a partial transcript', () => {
-  for (const type of ['response.completed', 'response.failed', 'response.incomplete', 'error']) {
-    const state = new SwitchHistory(100);
-    state.prepare({ input: 'hello' }, false, 60);
-    state.observe({ type, response: { id: 'a', output: [{ role: 'assistant', content: 'hi' }] } },
-      type === 'response.completed' ? 60 : 10);
-    assert.throws(() => state.prepare({ previous_response_id: 'a', input: 'next' }, true, 10), /full conversation/);
+test('unsuccessful responses cannot be used as a partial transcript', () => {
+  for (const type of ['response.cancelled', 'response.failed', 'response.incomplete', 'error']) {
+    const state = new SwitchHistory();
+    state.prepare({ input: 'hello' }, false);
+    state.observe({ type, response: { id: 'a', output: [{ role: 'assistant', content: 'hi' }] } });
+    assert.throws(() => state.prepare({ previous_response_id: 'a', input: 'next' }, true), /full conversation/);
   }
 });
 
