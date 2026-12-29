@@ -24,22 +24,39 @@ Use the slider to choose reasoning effort. Here it’s set to **Medium**.
 
 ## Astra and Sol throughput
 
-Median output tokens per second (TPS) from three runs per setting on 29 December 2026. We tested the signed-in ChatGPT Codex API and the global Bedrock route in `us-east-1` from the same Mac mini.
+Median output tokens per second (TPS) from three runs per setting on 29 December 2026. Both routes streamed the same 300-word writing prompt on a Mac mini. ChatGPT used the signed-in Codex API. Bedrock used the global route in `us-east-1`.
 
-| Model | Reasoning | ChatGPT Standard | Bedrock Standard | Bedrock vs. ChatGPT (Standard) | Bedrock Ultrafast |
-| --- | --- | ---: | ---: | ---: | ---: |
-| GPT-6.3 Astra | Medium | 45 | 61 | +35% | — |
-| GPT-6.3 Astra | High | 46 | 49 | +5% | — |
-| GPT-6.2 Astra | Medium | 32 | 44 | +36% | 98 |
-| GPT-6.2 Astra | High | 46 | 105 | +126% | 212 |
-| GPT-6.2 Sol | Medium | 48 | 79 | +66% | — |
-| GPT-6.2 Sol | High | 48 | 146 | +202% | — |
-| GPT-6.1 Sol | Medium | 47 | 86 | +84% | 306 |
-| GPT-6.1 Sol | High | 47 | 102 | +118% | 298 |
+🟢 Bedrock throughput was over 50% higher than ChatGPT’s. 🔴 Bedrock throughput was over 50% lower. Smaller differences use plain text.
 
-The percentage compares Bedrock Standard TPS with ChatGPT Standard TPS. ChatGPT reported Standard for all four Ultrafast probes. Bedrock served Ultrafast for 6.2 Astra and 6.1 Sol.
+### Standard
 
-Both routes streamed responses to the same 300-word writing prompt. TPS includes reasoning tokens and uses the full time from request to completion. See the [individual runs](docs/benchmarks/astra-sol-2026-12-29.csv) for token counts and elapsed time.
+| Model | Reasoning | ChatGPT TPS | Bedrock TPS | Bedrock difference |
+| --- | --- | ---: | ---: | ---: |
+| GPT-6.3 Astra | Medium | 45 | 61 | +35% |
+| GPT-6.3 Astra | High | 46 | 49 | +5% |
+| GPT-6.2 Astra | Medium | 32 | 44 | +36% |
+| GPT-6.2 Astra | High | 46 | 105 | 🟢 +126% |
+| GPT-6.2 Sol | Medium | 48 | 79 | 🟢 +66% |
+| GPT-6.2 Sol | High | 48 | 146 | 🟢 +202% |
+| GPT-6.1 Sol | Medium | 47 | 86 | 🟢 +84% |
+| GPT-6.1 Sol | High | 47 | 102 | 🟢 +118% |
+
+### Ultrafast requested
+
+| Model | Reasoning | ChatGPT tier reported | ChatGPT TPS | Bedrock TPS | Bedrock difference |
+| --- | --- | --- | ---: | ---: | ---: |
+| GPT-6.3 Astra | Medium | Standard | 45 | Unavailable | — |
+| GPT-6.3 Astra | High | Standard | 47 | Unavailable | — |
+| GPT-6.2 Astra | Medium | Standard | 102 | 98 | -4% |
+| GPT-6.2 Astra | High | Standard | 193 | 212 | +10% |
+| GPT-6.2 Sol | Medium | Standard | 175 | Unavailable | — |
+| GPT-6.2 Sol | High | Standard | 208 | Unavailable | — |
+| GPT-6.1 Sol | Medium | Standard | 227 | 306 | +35% |
+| GPT-6.1 Sol | High | Standard | 227 | 298 | +31% |
+
+Both providers received an Ultrafast request. ChatGPT reported Standard on completion, so the percentages above compare the observed speeds **with Ultrafast selected**. A verified Ultrafast-to-Ultrafast percentage requires both providers to report Ultrafast.
+
+TPS includes reasoning tokens and uses the full time from request to completion. The [individual runs](docs/benchmarks/astra-sol-2026-12-29.csv) include the requested tier, reported tier, token count and elapsed time.
 
 ## Bedrock speeds
 
