@@ -22,17 +22,24 @@ Use the slider to choose reasoning effort. Here it’s set to **Medium**.
 
 <img src="docs/images/reasoning-picker.png" alt="Reasoning slider set to Medium for GPT-6.2 Astra on Bedrock" width="330">
 
-## Astra throughput
+## Astra and Sol throughput
 
-Median output tokens per second across three runs per setting, measured from a Mac mini on 29 December 2026 using the global Bedrock route in `us-east-1`.
+Median output tokens per second (TPS) from three runs per setting on 29 December 2026. We tested the signed-in ChatGPT Codex API and the global Bedrock route in `us-east-1` from the same Mac mini.
 
-| Model and speed | Medium reasoning | High reasoning |
-| --- | ---: | ---: |
-| GPT-6.2 Astra · Ultrafast | 122 | 222 |
-| GPT-6.2 Astra · Standard | 45 | 96 |
-| GPT-6.3 Astra · Standard | 63 | 68 |
+| Model | Reasoning | ChatGPT Standard | Bedrock Standard | Bedrock vs. ChatGPT (Standard) | Bedrock Ultrafast |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GPT-6.3 Astra | Medium | 45 | 61 | +35% | — |
+| GPT-6.3 Astra | High | 46 | 49 | +5% | — |
+| GPT-6.2 Astra | Medium | 32 | 44 | +36% | 98 |
+| GPT-6.2 Astra | High | 46 | 105 | +126% | 212 |
+| GPT-6.2 Sol | Medium | 48 | 79 | +66% | — |
+| GPT-6.2 Sol | High | 48 | 146 | +202% | — |
+| GPT-6.1 Sol | Medium | 47 | 86 | +84% | 306 |
+| GPT-6.1 Sol | High | 47 | 102 | +118% | 298 |
 
-Each request used the same 300-word writing prompt. TPS counts all Bedrock output tokens, including reasoning, over the full request time. 2 of the 18 runs reached the 1,400-token cap and are included.
+The percentage compares Bedrock Standard TPS with ChatGPT Standard TPS. ChatGPT reported Standard for all four Ultrafast probes. Bedrock served Ultrafast for 6.2 Astra and 6.1 Sol.
+
+Both routes streamed responses to the same 300-word writing prompt. TPS includes reasoning tokens and uses the full time from request to completion. See the [individual runs](docs/benchmarks/astra-sol-2026-12-29.csv) for token counts and elapsed time.
 
 ## Bedrock speeds
 
